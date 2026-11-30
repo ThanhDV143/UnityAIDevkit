@@ -21,7 +21,8 @@ Describe 'UnityAIDevkit' {
         Mock Save-GitHubZip { throw 'network disabled in tests' }
         $claudeJson = Join-Path $m.Home '.claude.json'
         $codexToml = Join-Path $m.Home '.codex\config.toml'
-        $geminiMcp = Join-Path $m.Home '.gemini\config\mcp_config.json'
+        $agProfile = Join-Path $m.Home '.t3\userdata\providers\antigravity\abc123'
+        $geminiMcp = Join-Path $agProfile 'config\mcp_config.json'
         $url = 'http://127.0.0.1:8080/mcp'
     }
 
@@ -330,9 +331,10 @@ Describe 'UnityAIDevkit' {
             [IO.File]::ReadAllText($path).Trim() | Should -Be 'mine'
         }
 
-        It 'writes GEMINI.md once Antigravity has run' {
-            New-Item -ItemType Directory (Join-Path $m.Home '.gemini\config') -Force | Out-Null
+        It 'writes ~/.gemini/GEMINI.md once Antigravity has run in T3' {
+            New-Item -ItemType Directory $agProfile -Force | Out-Null
             Set-Guidelines
+            Test-Path (Join-Path $m.Home '.gemini\GEMINI.md') | Should -BeTrue
             Test-Guideline 'Antigravity' | Should -Be 'OK'
         }
     }
@@ -439,6 +441,13 @@ Describe 'UnityAIDevkit' {
             Test-AntigravityUnityMcp | Should -Be 'NotApplicable'
         }
 
+        It 'adds unityMCP to the empty config of a fresh T3 Antigravity profile' {
+            Write-TestFile $geminiMcp ''
+            Set-AntigravityUnityMcp
+            (Read-JsonFile $geminiMcp)['mcpServers']['unityMCP']['serverUrl'] | Should -Be $url
+            Test-Path (Join-Path $m.Home '.gemini') | Should -BeFalse
+        }
+
         It 'adds unityMCP to Antigravity and keeps other servers' {
             Write-TestFile $geminiMcp '{"mcpServers":{"other":{"command":"x","args":["a"]}}}'
             Set-AntigravityUnityMcp
@@ -526,6 +535,7 @@ Describe 'UnityAIDevkit' {
         }
 
         It 'copies Unity skills to Antigravity and drops ones Unity removed' {
+            New-Item -ItemType Directory $agProfile -Force | Out-Null
             New-Item -ItemType Directory $agSkills -Force | Out-Null
             New-FakeSkill (Join-Path $agSkills 'old-unity-skill') 'old'
             Write-TestFile (Join-Path $agSkills 'old-unity-skill\.UnityAIDevkit') 'x'
@@ -570,9 +580,23 @@ Describe 'UnityAIDevkit' {
         It 'wires CodeGraph only into agents that are present' {
             Add-FakeTool $m 'codegraph'
             Add-FakeTool $m 'claude'
-            New-Item -ItemType Directory (Join-Path $m.Home '.gemini\config') -Force | Out-Null
+            New-Item -ItemType Directory $agProfile -Force | Out-Null
             Set-CodeGraphWiring
-            Get-FakeCalls $m | Should -Contain 'codegraph install --yes --target=claude,antigravity'
+            Get-FakeCalls $m | Should -Contain 'codegraph install --yes --target=claude'
+            $entry = (Read-JsonFile $geminiMcp)['mcpServers']['codegraph']
+            $entry['command'] | Should -Be 'codegraph'
+            $entry['args'] -join ' ' | Should -Be 'serve --mcp'
+            Test-CodeGraphWiring 'Antigravity' | Should -Be 'OK'
+        }
+
+        It 'wires CodeGraph into Antigravity alone without running codegraph install' {
+            Add-FakeTool $m 'codegraph'
+            New-Item -ItemType Directory $agProfile -Force | Out-Null
+            Set-CodeGraphWiring
+            Get-FakeCalls $m | Should -BeNullOrEmpty
+            Test-CodeGraphWiring 'Antigravity' | Should -Be 'OK'
+            Remove-CodeGraphWiring
+            (Read-JsonFile $geminiMcp)['mcpServers'].ContainsKey('codegraph') | Should -BeFalse
         }
     }
 

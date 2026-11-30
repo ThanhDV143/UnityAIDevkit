@@ -159,7 +159,7 @@ Mỗi agent chỉ được cấu hình khi đã có mặt trên máy, nếu chư
 |---|---|
 | Claude Code | `claude` có trong PATH |
 | Codex | `codex` có trong PATH |
-| Antigravity | `~/.gemini/config` tồn tại (tạo ra khi Antigravity chạy lần đầu trong T3). Không tự tạo thư mục này để tránh làm rối bước migrate của Antigravity |
+| Antigravity | Có profile T3 trong `~/.t3/userdata/providers/antigravity/*` (tạo ra khi Antigravity chạy lần đầu trong T3) |
 
 ### [5] Check status
 Bảng chi tiết, không thay đổi gì: version, đường dẫn, và từng mục cấu hình (guideline block, MCP đã đăng ký, plugin, skill, biến môi trường telemetry, setting T3).
@@ -196,13 +196,15 @@ Chỉ tắt cho các tool phụ:
 
 Đăng ký riêng vào từng agent. Dùng đúng tên và định dạng mà Unity MCP tự ghi, để hai bên không ghi đè nhau.
 
+**Profile Antigravity của T3:** T3 chạy Antigravity với `GEMINI_HOME` riêng cho mỗi provider instance: `~/.t3/userdata/providers/antigravity/<sha256(instanceId)>` (instance mặc định `antigravity`). Mỗi lần khởi chạy, T3 link `~/.gemini/config/skills` và chép `~/.gemini/GEMINI.md` vào profile. MCP thì chỉ đọc từ `<profile T3>/config/mcp_config.json`, nên installer ghi MCP vào mọi profile tìm thấy. Khi file này có MCP server, T3 không dùng Antigravity để tạo văn bản phụ (tiêu đề thread, commit message).
+
 ### UnityMCP (HTTP, `http://127.0.0.1:8080/mcp`)
 
 | Agent | Lệnh / file | Tên |
 |---|---|---|
 | Claude Code | `claude mcp add -s user -t http UnityMCP http://127.0.0.1:8080/mcp` | `UnityMCP` |
 | Codex | `codex mcp add unityMCP --url http://127.0.0.1:8080/mcp` | `unityMCP` |
-| Antigravity | `~/.gemini/config/mcp_config.json` → `mcpServers.unityMCP.serverUrl` | `unityMCP` |
+| Antigravity | `<profile T3>/config/mcp_config.json` → `mcpServers.unityMCP.serverUrl` | `unityMCP` |
 
 **Vì sao giữ tên `UnityMCP` cho Claude:** mỗi lần mở Editor, Unity MCP chạy `StartupConfigRewrite`, đọc cả phạm vi user trong `~/.claude.json`. Thấy `UnityMCP` kiểu `http` khớp transport thì coi là đã cấu hình và bỏ qua. Unity chỉ xóa cả 3 phạm vi rồi ghi lại khi:
 - transport không khớp (project đặt stdio),
@@ -221,11 +223,13 @@ Nguồn: `MCPForUnity/Editor/Services/StartupConfigRewrite.cs`, `MCPForUnity/Edi
 Giao cho installer của CodeGraph:
 
 ```powershell
-codegraph install --yes --target=claude,codex,antigravity
+codegraph install --yes --target=claude,codex
 codegraph telemetry off
 ```
 
 Lệnh này ghi MCP, prompt hook và khối `<!-- CODEGRAPH_START/END -->` vào file guideline của từng agent.
+
+Antigravity không dùng `--target=antigravity` vì target này luôn ghi vào `~/.gemini`. Installer tự ghi `mcpServers.codegraph` (`codegraph serve --mcp`) vào `<profile T3>/config/mcp_config.json`.
 
 ## 10. Skills và plugin
 
@@ -329,9 +333,7 @@ Mọi file `.ps1` chỉ dùng ký tự ASCII: PowerShell 5.1 đọc file không 
 
 | Câu hỏi | Cách kiểm tra khi triển khai |
 |---|---|
-| Runtime Antigravity do T3 quản lý có đọc `~/.gemini/config/mcp_config.json` và `~/.gemini/GEMINI.md` không? | Mở thread Antigravity trong T3, hỏi danh sách MCP tool và nội dung guideline |
 | Claude trong T3 có nhận MCP phạm vi user không? (đọc code: có, trừ instance dùng `CLAUDE_CONFIG_DIR` riêng) | Mở thread Claude trong T3, hỏi danh sách MCP tool |
-| `codegraph install --target=antigravity` (viết cho Antigravity IDE) có tác dụng với runtime trong T3 không? | Như dòng đầu |
 | Cách gỡ chuẩn của Claude Code bản native installer trên Windows | Đọc tài liệu Claude Code trước khi viết `Claude.ps1` |
 
 ## 17. Tham khảo

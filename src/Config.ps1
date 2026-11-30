@@ -4,7 +4,7 @@
 # An agent's items are skipped (NotApplicable) until that agent is present:
 #   Claude      -> `claude` on PATH
 #   Codex       -> `codex` on PATH
-#   Antigravity -> ~/.gemini/config exists (created when Antigravity first runs in T3)
+#   Antigravity -> a T3 Antigravity profile exists (created when Antigravity first runs in T3)
 
 $script:UnityMcpUrl = 'http://127.0.0.1:8080/mcp'
 $script:UnityPluginId = 'unity@unity-agent-plugin'
@@ -18,11 +18,21 @@ function Get-CodexHome { if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Pa
 function Get-CodexConfigPath { Join-Path (Get-CodexHome) 'config.toml' }
 function Get-GeminiHome { Join-Path $script:UserHome '.gemini' }
 function Get-AntigravityConfigDir { Join-Path (Get-GeminiHome) 'config' }
-function Get-AntigravityMcpPath { Join-Path (Get-AntigravityConfigDir) 'mcp_config.json' }
+
+# T3 runs Antigravity with a private GEMINI_HOME per provider instance:
+# <T3 home>\userdata\providers\antigravity\<sha256 of instance id>. On each launch T3 links
+# ~/.gemini/config/skills and copies ~/.gemini/GEMINI.md into it, but MCP servers are read only
+# from the profile's own config\mcp_config.json.
+function Get-AntigravityProfiles {
+    $root = Join-Path (Get-T3Home) 'userdata\providers\antigravity'
+    if (-not (Test-Path -LiteralPath $root)) { return @() }
+    return @(Get-ChildItem -LiteralPath $root -Directory | ForEach-Object { $_.FullName })
+}
+function Get-AntigravityMcpPaths { @(Get-AntigravityProfiles | ForEach-Object { Join-Path $_ 'config\mcp_config.json' }) }
 
 function Test-ClaudeAgent { [bool](Get-CommandPath 'claude') }
 function Test-CodexAgent { [bool](Get-CommandPath 'codex') }
-function Test-AntigravityAgent { Test-Path -LiteralPath (Get-AntigravityConfigDir) }
+function Test-AntigravityAgent { @(Get-AntigravityProfiles).Count -gt 0 }
 
 function Test-AgentPresent([string]$Agent) {
     switch ($Agent) {
@@ -247,45 +257,61 @@ function Remove-CodexUnityMcp {
     }
 }
 
-function Test-AntigravityUnityMcp {
+function Test-AntigravityMcpServer([string]$Name, [scriptblock]$IsCurrent) {
+    # OK only when every T3 Antigravity profile has the server and $IsCurrent accepts each entry.
     if (-not (Test-AntigravityAgent)) { return 'NotApplicable' }
-    try { $entry = Get-JsonValue (Read-JsonFile (Get-AntigravityMcpPath)) @('mcpServers', 'unityMCP') } catch { return 'Fail' }
-    if (-not $entry) { return 'Missing' }
-    if ((Get-JsonValue $entry @('serverUrl')) -ne $script:UnityMcpUrl) { return 'Outdated' }
-    return 'OK'
+    $state = 'OK'
+    foreach ($path in Get-AntigravityMcpPaths) {
+        try { $entry = Get-JsonValue (Read-JsonFile $path) @('mcpServers', $Name) } catch { return 'Fail' }
+        if (-not $entry) { return 'Missing' }
+        if (-not (& $IsCurrent $entry)) { $state = 'Outdated' }
+    }
+    return $state
+}
+
+function Set-AntigravityMcpServer([string]$Name, $Entry) {
+    foreach ($path in Get-AntigravityMcpPaths) {
+        try {
+            $cfg = Read-JsonFile $path
+            $servers = Get-JsonChild $cfg 'mcpServers'
+            $servers[$Name] = $Entry
+            Write-JsonFile $path $cfg
+            Write-Ok "Antigravity: $Name -> $path"
+        } catch {
+            Write-Fail "Antigravity MCP config not changed: $($_.Exception.Message)"
+        }
+    }
+}
+
+function Remove-AntigravityMcpServer([string]$Name) {
+    foreach ($path in Get-AntigravityMcpPaths) {
+        if (-not (Test-Path -LiteralPath $path)) { continue }
+        try {
+            $cfg = Read-JsonFile $path
+            $servers = Get-JsonValue $cfg @('mcpServers')
+            if ($servers -is [System.Collections.IDictionary] -and $servers.Remove($Name)) {
+                Write-JsonFile $path $cfg
+                Write-Ok "Antigravity: $Name removed"
+            }
+        } catch {
+            Write-Fail "Antigravity MCP config not changed: $($_.Exception.Message)"
+        }
+    }
+}
+
+function Test-AntigravityUnityMcp {
+    return Test-AntigravityMcpServer 'unityMCP' { param($entry) (Get-JsonValue $entry @('serverUrl')) -eq $script:UnityMcpUrl }
 }
 
 function Set-AntigravityUnityMcp {
     if (-not (Test-AntigravityAgent)) { Write-Note 'Antigravity not set up yet (open it once in T3) - unityMCP skipped'; return }
-    $path = Get-AntigravityMcpPath
-    try {
-        $cfg = Read-JsonFile $path
-        $servers = Get-JsonChild $cfg 'mcpServers'
-        $entry = New-JsonObject
-        $entry['serverUrl'] = $script:UnityMcpUrl
-        $entry['disabled'] = $false
-        $servers['unityMCP'] = $entry
-        Write-JsonFile $path $cfg
-        Write-Ok "Antigravity: unityMCP -> $script:UnityMcpUrl"
-    } catch {
-        Write-Fail "Antigravity MCP config not changed: $($_.Exception.Message)"
-    }
+    $entry = New-JsonObject
+    $entry['serverUrl'] = $script:UnityMcpUrl
+    $entry['disabled'] = $false
+    Set-AntigravityMcpServer 'unityMCP' $entry
 }
 
-function Remove-AntigravityUnityMcp {
-    $path = Get-AntigravityMcpPath
-    if (-not (Test-Path -LiteralPath $path)) { return }
-    try {
-        $cfg = Read-JsonFile $path
-        $servers = Get-JsonValue $cfg @('mcpServers')
-        if ($servers -is [System.Collections.IDictionary] -and $servers.Remove('unityMCP')) {
-            Write-JsonFile $path $cfg
-            Write-Ok 'Antigravity: unityMCP removed'
-        }
-    } catch {
-        Write-Fail "Antigravity MCP config not changed: $($_.Exception.Message)"
-    }
-}
+function Remove-AntigravityUnityMcp { Remove-AntigravityMcpServer 'unityMCP' }
 
 # ---------------------------------------------------------------- CodeGraph wiring
 
@@ -295,7 +321,7 @@ function Test-CodeGraphWiring([string]$Agent) {
     switch ($Agent) {
         'Claude' { $ok = [bool](Get-JsonValue (Get-ClaudeJson) @('mcpServers', 'codegraph')) }
         'Codex' { $ok = [bool](Get-TomlSection (Read-TextFile (Get-CodexConfigPath)) 'mcp_servers.codegraph') }
-        'Antigravity' { try { $ok = [bool](Get-JsonValue (Read-JsonFile (Get-AntigravityMcpPath)) @('mcpServers', 'codegraph')) } catch { $ok = $false } }
+        'Antigravity' { return Test-AntigravityMcpServer 'codegraph' { $true } }
     }
     if ($ok) { return 'OK' }
     return 'Missing'
@@ -307,17 +333,25 @@ function Set-CodeGraphWiring {
     $targets = @()
     if (Test-ClaudeAgent) { $targets += 'claude' }
     if (Test-CodexAgent) { $targets += 'codex' }
-    if (Test-AntigravityAgent) { $targets += 'antigravity' }
-    if ($targets.Count -eq 0) { Write-Note 'No agent present - skipped'; return }
-    Backup-File (Join-Path (Get-ClaudeHome) 'CLAUDE.md')
-    Backup-File (Join-Path (Get-CodexHome) 'AGENTS.md')
-    Backup-File (Get-CodexConfigPath)
-    Backup-File (Get-AntigravityMcpPath)
-    if ((Invoke-Native 'codegraph' @('install', '--yes', "--target=$($targets -join ',')")) -eq 0) { Write-Ok "CodeGraph wired into: $($targets -join ', ')" }
-    else { Write-Fail 'codegraph install failed' }
+    if ($targets.Count -eq 0 -and -not (Test-AntigravityAgent)) { Write-Note 'No agent present - skipped'; return }
+    if ($targets.Count -gt 0) {
+        Backup-File (Join-Path (Get-ClaudeHome) 'CLAUDE.md')
+        Backup-File (Join-Path (Get-CodexHome) 'AGENTS.md')
+        Backup-File (Get-CodexConfigPath)
+        if ((Invoke-Native 'codegraph' @('install', '--yes', "--target=$($targets -join ',')")) -eq 0) { Write-Ok "CodeGraph wired into: $($targets -join ', ')" }
+        else { Write-Fail 'codegraph install failed' }
+    }
+    # codegraph's own antigravity target writes ~/.gemini, which T3's Antigravity profile does not read.
+    if (Test-AntigravityAgent) {
+        $entry = New-JsonObject
+        $entry['command'] = 'codegraph'
+        $entry['args'] = @('serve', '--mcp')
+        Set-AntigravityMcpServer 'codegraph' $entry
+    }
 }
 
 function Remove-CodeGraphWiring {
+    Remove-AntigravityMcpServer 'codegraph'
     if (-not (Get-CommandPath 'codegraph')) { return }
     if ((Invoke-Native 'codegraph' @('uninstall', '--keep-cli', '--yes')) -eq 0) { Write-Ok 'CodeGraph removed from agents (CLI kept)' }
     else { Write-Fail 'codegraph uninstall --keep-cli failed' }
