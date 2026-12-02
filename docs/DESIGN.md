@@ -97,7 +97,7 @@ Phần đầu menu **không gọi mạng** (mở nhanh). Việc tìm bản mới
 | # | Component | Install | Update | Uninstall (app) | Dữ liệu (mức 3) |
 |---|---|---|---|---|---|
 | 1 | Git | `winget install Git.Git` | `winget upgrade` | `winget uninstall` | — |
-| 2 | uv / uvx | `winget install astral-sh.uv` | `winget upgrade` | `winget uninstall` | `%LOCALAPPDATA%\uv` (cache, tool) |
+| 2 | uv / uvx | `irm https://astral.sh/uv/install.ps1 \| iex` | `uv self update` (bản mới nhất đọc từ GitHub Releases) | xóa `uv.exe`, `uvx.exe`, `uvw.exe` trong `~/.local/bin` và `%LOCALAPPDATA%\uv\uv-receipt.json`; giữ mục PATH `~/.local/bin` (Claude Code dùng chung) | `%LOCALAPPDATA%\uv` (cache, tool) |
 | 3 | T3 Code desktop | `winget install T3Tools.T3Code` | `winget upgrade` | `winget uninstall` | `~/.t3` |
 | 4 | Claude Code | `irm https://claude.ai/install.ps1 \| iex` | `claude update` | theo hướng dẫn gỡ của native installer (cần kiểm tra; tối thiểu xóa `~/.local/bin/claude.exe`) | `~/.claude`, `~/.claude.json` |
 | 5 | Codex CLI | `irm https://chatgpt.com/codex/install.ps1 \| iex` | chạy lại installer (bản mới nhất đọc từ `releases.openai.com/codex/channels/latest`) | xóa junction `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`, `~/.codex/packages/standalone` và mục PATH | `~/.codex` |
@@ -127,7 +127,7 @@ Antigravity CLI **không** cài riêng: T3 tự cài và quản lý runtime Anti
 - **PATH**: sau mỗi lần cài, đọc lại PATH từ registry (Machine + User) vào tiến trình hiện tại, nếu không bước sau sẽ báo nhầm `Missing`.
 - **Quyền admin**: script chạy bằng quyền user. Gói winget cần admin thì winget tự bật UAC cho riêng gói đó.
 - **Tiến trình đang chạy**: trước khi update, kiểm tra T3, `claude`, `codex` có đang chạy không và nhắc đóng.
-- **Codex cài bằng winget (bản cũ của tool)**: nếu còn thư mục `WinGet\Packages\OpenAI.Codex_*`, kế hoạch [1]/[2] ghi `reinstall (official installer)` dù version đã mới nhất. Script chạy installer chính thức trước; thành công mới xóa hard link `codex.exe` cũ trong thư mục gói rồi `winget uninstall OpenAI.Codex`. Installer lỗi thì bản winget vẫn giữ nguyên. Dữ liệu `~/.codex` không đổi. Uninstall cũng gỡ bản winget nếu còn.
+- **uv và Codex cài bằng winget (bản cũ của tool)**: nếu còn thư mục `WinGet\Packages\astral-sh.uv_*` hoặc `WinGet\Packages\OpenAI.Codex_*`, kế hoạch [1]/[2] ghi `reinstall (official installer)` dù version đã mới nhất. Script chạy installer chính thức trước; thành công mới `winget uninstall` (với Codex: xóa hard link `codex.exe` cũ trong thư mục gói trước), rồi dọn phần winget bỏ sót: symlink trong `WinGet\Links` trỏ vào thư mục gói, thư mục gói và mục PATH của nó. Installer lỗi thì bản winget vẫn giữ nguyên. Dữ liệu (`~/.codex`, `%LOCALAPPDATA%\uv`) không đổi. Uninstall cũng gỡ bản winget nếu còn. Gỡ bản winget lỗi (thường do tiến trình đang giữ file) thì lần chạy sau thử lại.
 
 ## 6. Hành động trong menu
 

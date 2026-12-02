@@ -18,6 +18,7 @@ Describe 'UnityAIDevkit' {
         Mock Get-T3InstallEntry { $null }
         Mock Invoke-RemoteInstaller { $true }
         Mock Get-CodexLatestVersion { $null }
+        Mock Get-UvLatestVersion { $null }
         Mock Remove-UserPathEntry { }
         Mock Save-GitHubFolder { throw 'network disabled in tests' }
         Mock Save-GitHubZip { throw 'network disabled in tests' }
@@ -126,11 +127,31 @@ Describe 'UnityAIDevkit' {
             Invoke-ComponentAction (Get-Component 'git') 'install' | Should -BeFalse
         }
 
-        It 'updates a standalone uv with "uv self update" when winget does not manage it' {
-            Add-FakeTool $m 'winget' -SubcommandExit @{ upgrade = -1978335212 }
+        It 'installs uv with the official installer' {
+            Add-FakeTool $m 'winget'
+            Invoke-ComponentAction (Get-Component 'uv') 'install' | Should -BeTrue
+            Should -Invoke Invoke-RemoteInstaller -Times 1 -ParameterFilter { $Url -eq 'https://astral.sh/uv/install.ps1' }
+            Get-FakeCalls $m | Where-Object { $_ -like 'winget*' } | Should -BeNullOrEmpty
+        }
+
+        It 'updates uv with "uv self update"' {
             Add-FakeTool $m 'uv' -Version 'uv 0.13.1'
             Invoke-ComponentAction (Get-Component 'uv') 'update' | Should -BeTrue
             Get-FakeCalls $m | Should -Contain 'uv self update'
+        }
+
+        It 'moves a winget uv to the official installer' {
+            Add-FakeTool $m 'winget'
+            $pkg = Join-Path $m.Local 'Microsoft\WinGet\Packages\astral-sh.uv_Microsoft.Winget.Source_8wekyb3d8bbwe'
+            Write-TestFile (Join-Path $pkg 'uv.exe') 'x'
+            Add-FakeTool $m 'uv' -Version 'uv 0.13.12'
+            Mock Get-UvLatestVersion { '0.13.12' }
+            (@(Get-InstallPlan @('uv'))[0]).Action | Should -Be 'migrate'
+            Invoke-ComponentAction (Get-Component 'uv') 'migrate' | Should -BeTrue
+            Should -Invoke Invoke-RemoteInstaller -Times 1 -ParameterFilter { $Url -eq 'https://astral.sh/uv/install.ps1' }
+            (Get-FakeCalls $m) -join "`n" | Should -Match 'winget uninstall --id astral-sh\.uv -e'
+            Test-Path $pkg | Should -BeFalse
+            Should -Invoke Remove-UserPathEntry -Times 1 -ParameterFilter { $Dir -eq $pkg }
         }
 
         It 'does not fail an update of a tool installed outside winget' {
@@ -173,12 +194,23 @@ Describe 'UnityAIDevkit' {
             Invoke-ComponentAction (Get-Component 'claude') 'uninstall' | Should -BeFalse
         }
 
-        It 'removes standalone uv binaries when winget does not manage uv' {
-            Add-FakeTool $m 'winget' -SubcommandExit @{ uninstall = -1978335212 }
-            Add-FakeTool $m 'uv' -Version 'uv 0.13.1'
-            Write-TestFile (Join-Path $m.Bin 'uvx.exe') 'x'
+        It 'removes the official uv install and keeps the rest of ~/.local/bin' {
+            $bin = Join-Path $m.Home '.local\bin'
+            foreach ($f in @('uv.exe', 'uvx.exe', 'uvw.exe', 'claude.exe')) { Write-TestFile (Join-Path $bin $f) 'x' }
+            $receipt = Join-Path $m.Local 'uv\uv-receipt.json'
+            Write-TestFile $receipt '{}'
+            Write-TestFile (Join-Path $m.Local 'uv\cache\x') 'x'
             Invoke-ComponentAction (Get-Component 'uv') 'uninstall' | Should -BeTrue
-            Test-Path (Join-Path $m.Bin 'uvx.exe') | Should -BeFalse
+            foreach ($f in @('uv.exe', 'uvx.exe', 'uvw.exe')) { Test-Path (Join-Path $bin $f) | Should -BeFalse }
+            Test-Path (Join-Path $bin 'claude.exe') | Should -BeTrue
+            Test-Path $receipt | Should -BeFalse
+            Test-Path (Join-Path $m.Local 'uv\cache\x') | Should -BeTrue
+            Should -Invoke Remove-UserPathEntry -Times 0
+        }
+
+        It 'does not claim to uninstall a uv it did not install' {
+            Add-FakeTool $m 'uv' -Version 'uv 0.13.1'   # e.g. pip
+            Invoke-ComponentAction (Get-Component 'uv') 'uninstall' | Should -BeFalse
         }
 
         It 'reads the latest CodeGraph version from "codegraph upgrade --check"' {

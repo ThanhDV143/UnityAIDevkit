@@ -197,7 +197,7 @@ function Invoke-InstallUpdate([string[]]$Ids) {
     $todo = @($plan | Where-Object { @('install', 'update', 'migrate', 'keep', 'clean') -contains $_.Action })
 
     if ($todo.Count -gt 0) {
-        $wingetIds = @('git', 'uv', 't3')
+        $wingetIds = @('git', 't3')
         if (-not (Test-Winget) -and @($todo | Where-Object { $wingetIds -contains $_.Component.Id }).Count -gt 0) {
             Write-Fail 'winget is not available. Update "App Installer" from the Microsoft Store, then run this again.'
             return

@@ -30,12 +30,68 @@ function Uninstall-ViaWinget([string]$Id, [string]$Name) {
     return ($r -eq 'ok')
 }
 
+# ---------------------------------------------------------------- winget copies from older versions
+# Older versions of this tool installed uv and Codex as winget portable packages. They are now installed
+# with the vendor installer; the winget copy is removed once the new one is in place.
+
+function Get-WingetPackageDir([string]$Id) {
+    $root = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
+    $dir = Get-ChildItem -LiteralPath $root -Directory -Filter "${Id}_*" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($dir) { return $dir.FullName }
+    return $null
+}
+
+function Remove-WingetPortable([string]$Id, [string]$Name) {
+    # Returns $true when no winget copy is left.
+    $dir = Get-WingetPackageDir $Id
+    if (-not $dir) { return $true }
+    if (-not (Test-Winget)) { Write-Fail "winget is not available to remove the old $Name at $dir"; return $false }
+    if ((Uninstall-WingetPackage $Id) -eq 'fail') { Write-Fail "winget could not remove the old $Name at $dir"; return $false }
+    # winget normally removes these too; clean up whatever it left (e.g. when it no longer knows the package).
+    $links = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Links'
+    foreach ($l in @(Get-ChildItem -LiteralPath $links -Force -ErrorAction SilentlyContinue)) {
+        if ($l.LinkType -eq 'SymbolicLink' -and ([string]$l.Target).StartsWith($dir, [StringComparison]::OrdinalIgnoreCase)) { Remove-Item -LiteralPath $l.FullName -Force }
+    }
+    Remove-PathSafe $dir
+    Remove-UserPathEntry $dir
+    Update-SessionPath
+    Write-Ok "Removed the winget copy of $Name"
+    return $true
+}
+
+# ---------------------------------------------------------------- uv helpers
+# Official installer (irm https://astral.sh/uv/install.ps1 | iex): uv, uvx, uvw in ~/.local/bin (shared with
+# Claude Code, so that PATH entry stays), receipt in %LOCALAPPDATA%\uv for `uv self update`.
+
+$script:UvInstallerUrl = 'https://astral.sh/uv/install.ps1'
+
+function Get-UvLatestVersion {
+    $r = Invoke-RestMethod -UseBasicParsing -Uri 'https://api.github.com/repos/astral-sh/uv/releases/latest' -Headers @{ 'User-Agent' = 'UnityAIDevkit' } -TimeoutSec 30
+    if ([string]$r.tag_name -match '(\d+\.\d+\.\d+\S*)$') { return $Matches[1] }
+    return $null
+}
+
+function Install-Uv {
+    # Official installer first, so a failed download leaves the winget copy working.
+    if (-not (Invoke-RemoteInstaller $script:UvInstallerUrl)) { return $false }
+    return (Remove-WingetPortable 'astral-sh.uv' 'uv')
+}
+
+function Uninstall-Uv {
+    $ok = Remove-WingetPortable 'astral-sh.uv' 'uv'
+    $dir = Join-Path $script:UserHome '.local\bin'
+    foreach ($f in @('uv.exe', 'uvx.exe', 'uvw.exe')) { Remove-PathSafe (Join-Path $dir $f) }
+    Remove-PathSafe (Join-Path $env:LOCALAPPDATA 'uv\uv-receipt.json')
+    Update-SessionPath
+    $exe = Get-CommandPath 'uv'
+    if ($exe) { Write-Note "uv at $exe was not installed by the official installer; remove it manually."; return $false }
+    return $ok
+}
+
 # ---------------------------------------------------------------- Codex CLI helpers
 # Official installer (irm https://chatgpt.com/codex/install.ps1 | iex): releases in
 # <CODEX_HOME>\packages\standalone with a `current` junction, and a `bin` junction in
 # %LOCALAPPDATA%\Programs\OpenAI\Codex that it puts on the user PATH. Re-running it updates.
-# Older versions of this tool installed Codex with winget (portable package, plus a codex.exe hard link
-# when winget could not create its alias); that copy is removed once the official one is in place.
 
 $script:CodexInstallerUrl = 'https://chatgpt.com/codex/install.ps1'
 
@@ -47,30 +103,10 @@ function Get-CodexLatestVersion {
     return $null
 }
 
-function Get-CodexWingetDir {
-    $root = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
-    $dir = Get-ChildItem -LiteralPath $root -Directory -Filter 'OpenAI.Codex_*' -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($dir) { return $dir.FullName }
-    return $null
-}
-
 function Remove-CodexWinget {
-    # Returns $true when no winget copy is left.
-    $dir = Get-CodexWingetDir
-    if (-not $dir) { return $true }
-    if (-not (Test-Winget)) { Write-Fail "winget is not available to remove the old Codex at $dir"; return $false }
-    Remove-PathSafe (Join-Path $dir 'codex.exe')   # hard link from older versions of this tool
-    if ((Uninstall-WingetPackage 'OpenAI.Codex') -eq 'fail') { Write-Fail "winget could not remove the old Codex at $dir"; return $false }
-    # winget normally removes these too; clean up whatever it left (e.g. when it no longer knows the package).
-    $links = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Links'
-    foreach ($l in @(Get-ChildItem -LiteralPath $links -Filter 'codex*.exe' -ErrorAction SilentlyContinue)) {
-        if ($l.LinkType -eq 'SymbolicLink' -and ([string]$l.Target).StartsWith($dir, [StringComparison]::OrdinalIgnoreCase)) { Remove-Item -LiteralPath $l.FullName -Force }
-    }
-    Remove-PathSafe $dir
-    Remove-UserPathEntry $dir
-    Update-SessionPath
-    Write-Ok 'Removed the winget copy of Codex'
-    return $true
+    $dir = Get-WingetPackageDir 'OpenAI.Codex'
+    if ($dir) { Remove-PathSafe (Join-Path $dir 'codex.exe') }   # hard link made when winget could not create its alias
+    return (Remove-WingetPortable 'OpenAI.Codex' 'Codex')
 }
 
 function Install-Codex {
@@ -149,23 +185,11 @@ $script:Components = @(
     @{
         Id = 'uv'; Name = 'uv'
         Test = { Test-CliComponent 'uv' @() }
-        Latest = { Get-WingetLatestVersion 'astral-sh.uv' }
-        Install = { Install-WingetPackage 'astral-sh.uv' }
-        Update = {
-            $r = Update-WingetPackage 'astral-sh.uv'
-            if ($r -eq 'notfound') { return ((Invoke-Native 'uv' @('self', 'update')) -eq 0) }   # standalone install
-            return ($r -eq 'ok')
-        }
-        Uninstall = {
-            $r = Uninstall-WingetPackage 'astral-sh.uv'
-            if ($r -ne 'notfound') { return ($r -eq 'ok') }
-            # Standalone install: remove the binaries next to uv.exe.
-            $exe = Get-CommandPath 'uv'
-            if (-not $exe) { return $true }
-            $dir = Split-Path -Parent $exe
-            foreach ($f in @('uv.exe', 'uvx.exe', 'uvw.exe')) { Remove-PathSafe (Join-Path $dir $f) }
-            return $true
-        }
+        Migrate = { [bool](Get-WingetPackageDir 'astral-sh.uv') }
+        Latest = { Get-UvLatestVersion }
+        Install = { Install-Uv }
+        Update = { (Invoke-Native 'uv' @('self', 'update')) -eq 0 }
+        Uninstall = { Uninstall-Uv }
         DataPaths = @((Join-Path $env:LOCALAPPDATA 'uv'), (Join-Path $env:APPDATA 'uv'))
         # MCP servers run through uvx (Unity MCP over stdio): Windows cannot replace uv/uvx.exe while they run.
         Processes = @('uv', 'uvx', 'uvw')
@@ -191,7 +215,7 @@ $script:Components = @(
     @{
         Id = 'codex'; Name = 'Codex CLI'
         Test = { Test-CliComponent 'codex' @((Join-Path $script:UserHome '.codex')) }
-        Migrate = { [bool](Get-CodexWingetDir) }
+        Migrate = { [bool](Get-WingetPackageDir 'OpenAI.Codex') }
         Latest = { Get-CodexLatestVersion }
         Install = { Install-Codex }
         Update = { Install-Codex }
