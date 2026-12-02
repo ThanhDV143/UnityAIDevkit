@@ -3,6 +3,7 @@
 # Each component is a hashtable:
 #   Id, Name     identifiers
 #   Test         -> New-Status (OK | Missing | Residual)
+#   Migrate      optional -> $true when an installed copy must be reinstalled the current way
 #   Latest       -> newest version string, or $null when only the tool itself knows
 #   Install      -> $true / $false
 #   Update       -> $true / $false
@@ -30,42 +31,73 @@ function Uninstall-ViaWinget([string]$Id, [string]$Name) {
 }
 
 # ---------------------------------------------------------------- Codex CLI helpers
-# winget installs Codex as a portable package. Its `codex` alias is a symlink in WinGet\Links, which needs
-# Developer Mode or admin rights; without them winget only puts the package folder on PATH, and that folder
-# has no codex.exe (the binary is codex-<target>.exe). A hard link needs no special rights and sits next to
-# codex-resources, so Codex still finds its files. winget can replace the folder on update: relink then.
+# Official installer (irm https://chatgpt.com/codex/install.ps1 | iex): releases in
+# <CODEX_HOME>\packages\standalone with a `current` junction, and a `bin` junction in
+# %LOCALAPPDATA%\Programs\OpenAI\Codex that it puts on the user PATH. Re-running it updates.
+# Older versions of this tool installed Codex with winget (portable package, plus a codex.exe hard link
+# when winget could not create its alias); that copy is removed once the official one is in place.
 
-function Get-CodexPackageDir {
+$script:CodexInstallerUrl = 'https://chatgpt.com/codex/install.ps1'
+
+function Get-CodexBinDir { Join-Path $env:LOCALAPPDATA 'Programs\OpenAI\Codex\bin' }
+
+function Get-CodexLatestVersion {
+    $r = Invoke-RestMethod -UseBasicParsing -Uri 'https://releases.openai.com/codex/channels/latest' -TimeoutSec 30
+    if ([string]$r.tag_name -match '(\d+\.\d+\.\d+\S*)$') { return $Matches[1] }
+    return $null
+}
+
+function Get-CodexWingetDir {
     $root = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
     $dir = Get-ChildItem -LiteralPath $root -Directory -Filter 'OpenAI.Codex_*' -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($dir) { return $dir.FullName }
     return $null
 }
 
-function Repair-CodexCommand {
-    # Returns $true when `codex` resolves afterwards.
-    $dir = Get-CodexPackageDir
-    $found = Get-CommandPath 'codex'
-    if (-not $dir) { return [bool]$found }
-    $link = Join-Path $dir 'codex.exe'
-    if ($found -and $found -ne $link) { return $true }   # the winget alias works
-    $entry = 'codex-x86_64-pc-windows-msvc.exe'
-    try {
-        $e = Get-JsonValue (Read-JsonFile (Join-Path $dir 'codex-package.json')) @('entrypoint')
-        if ($e) { $entry = [string]$e }
-    } catch { }
-    $target = Join-Path $dir $entry
-    if (-not (Test-Path -LiteralPath $target)) { Write-Fail "Codex entry point not found: $target"; return $false }
-    Remove-PathSafe $link
-    New-Item -ItemType HardLink -Path $link -Value $target | Out-Null
+function Remove-CodexWinget {
+    # Returns $true when no winget copy is left.
+    $dir = Get-CodexWingetDir
+    if (-not $dir) { return $true }
+    if (-not (Test-Winget)) { Write-Fail "winget is not available to remove the old Codex at $dir"; return $false }
+    Remove-PathSafe (Join-Path $dir 'codex.exe')   # hard link from older versions of this tool
+    if ((Uninstall-WingetPackage 'OpenAI.Codex') -eq 'fail') { Write-Fail "winget could not remove the old Codex at $dir"; return $false }
+    # winget normally removes these too; clean up whatever it left (e.g. when it no longer knows the package).
+    $links = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Links'
+    foreach ($l in @(Get-ChildItem -LiteralPath $links -Filter 'codex*.exe' -ErrorAction SilentlyContinue)) {
+        if ($l.LinkType -eq 'SymbolicLink' -and ([string]$l.Target).StartsWith($dir, [StringComparison]::OrdinalIgnoreCase)) { Remove-Item -LiteralPath $l.FullName -Force }
+    }
+    Remove-PathSafe $dir
+    Remove-UserPathEntry $dir
     Update-SessionPath
-    Write-Ok "Linked codex.exe -> $entry (winget could not create the codex alias)"
-    return [bool](Get-CommandPath 'codex')
+    Write-Ok 'Removed the winget copy of Codex'
+    return $true
 }
 
-function Remove-CodexLink {
-    $dir = Get-CodexPackageDir
-    if ($dir) { Remove-PathSafe (Join-Path $dir 'codex.exe') }
+function Install-Codex {
+    # Official installer first, so a failed download leaves the winget copy working.
+    if (-not (Invoke-RemoteInstaller $script:CodexInstallerUrl)) { return $false }
+    return (Remove-CodexWinget)
+}
+
+function Remove-Junction([string]$Path) {
+    # Remove-Item -Recurse in PowerShell 5.1 follows junctions into their target: delete the link only.
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if (-not $item) { return }
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { [IO.Directory]::Delete($Path) } else { Remove-PathSafe $Path }
+}
+
+function Uninstall-Codex {
+    $ok = Remove-CodexWinget
+    $bin = Get-CodexBinDir
+    $root = Join-Path (Get-CodexHome) 'packages\standalone'
+    Remove-Junction $bin
+    Remove-Junction (Join-Path $root 'current')
+    Remove-PathSafe $root
+    Remove-UserPathEntry $bin
+    Update-SessionPath
+    $exe = Get-CommandPath 'codex'
+    if ($exe) { Write-Note "Codex CLI at $exe was not installed by the official installer; remove it manually."; return $false }
+    return $ok
 }
 
 # ---------------------------------------------------------------- T3 Code helpers
@@ -159,10 +191,11 @@ $script:Components = @(
     @{
         Id = 'codex'; Name = 'Codex CLI'
         Test = { Test-CliComponent 'codex' @((Join-Path $script:UserHome '.codex')) }
-        Latest = { Get-WingetLatestVersion 'OpenAI.Codex' }
-        Install = { (Install-WingetPackage 'OpenAI.Codex') -and (Repair-CodexCommand) }
-        Update = { (Update-ViaWinget 'OpenAI.Codex' 'Codex CLI') -and (Repair-CodexCommand) }
-        Uninstall = { Remove-CodexLink; Uninstall-ViaWinget 'OpenAI.Codex' 'Codex CLI' }
+        Migrate = { [bool](Get-CodexWingetDir) }
+        Latest = { Get-CodexLatestVersion }
+        Install = { Install-Codex }
+        Update = { Install-Codex }
+        Uninstall = { Uninstall-Codex }
         DataPaths = @((Join-Path $script:UserHome '.codex'))
         Processes = @('codex')
     },

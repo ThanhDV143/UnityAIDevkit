@@ -81,7 +81,8 @@ function Get-InstallPlan([string[]]$Ids) {
             'Missing' { $action = 'install' }
             'Residual' { $action = 'residual' }
             'OK' {
-                if (-not $latest) { $action = 'update' }
+                if ($c.Migrate -and (& $c.Migrate)) { $action = 'migrate' }
+                elseif (-not $latest) { $action = 'update' }
                 elseif (Test-NewerVersion $latest $st.Version) { $action = 'update' }
                 else { $action = 'none' }
             }
@@ -101,6 +102,7 @@ function Write-Plan($Plan) {
         switch ($p.Action) {
             'install' { $text = 'install'; $color = 'Cyan' }
             'update' { if ($p.Latest) { $text = 'update' } else { $text = 'update (tool checks)' }; $color = 'Cyan' }
+            'migrate' { $text = 'reinstall (official installer)'; $color = 'Cyan' }
             'clean' { $text = 'delete data, then install'; $color = 'Yellow' }
             'keep' { $text = 'install, keep config'; $color = 'Cyan' }
             'skip' { $text = 'skip'; $color = 'DarkGray' }
@@ -192,10 +194,10 @@ function Invoke-InstallUpdate([string[]]$Ids) {
     $hadResidual = @($plan | Where-Object { $_.Action -eq 'residual' }).Count -gt 0
     Resolve-Residuals $plan
     if ($hadResidual) { Write-Plan $plan }
-    $todo = @($plan | Where-Object { @('install', 'update', 'keep', 'clean') -contains $_.Action })
+    $todo = @($plan | Where-Object { @('install', 'update', 'migrate', 'keep', 'clean') -contains $_.Action })
 
     if ($todo.Count -gt 0) {
-        $wingetIds = @('git', 'uv', 'codex', 't3')
+        $wingetIds = @('git', 'uv', 't3')
         if (-not (Test-Winget) -and @($todo | Where-Object { $wingetIds -contains $_.Component.Id }).Count -gt 0) {
             Write-Fail 'winget is not available. Update "App Installer" from the Microsoft Store, then run this again.'
             return

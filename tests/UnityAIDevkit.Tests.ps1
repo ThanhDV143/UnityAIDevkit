@@ -17,6 +17,8 @@ Describe 'UnityAIDevkit' {
         Mock Remove-UserEnv { $script:UserEnv.Remove($Name) }
         Mock Get-T3InstallEntry { $null }
         Mock Invoke-RemoteInstaller { $true }
+        Mock Get-CodexLatestVersion { $null }
+        Mock Remove-UserPathEntry { }
         Mock Save-GitHubFolder { throw 'network disabled in tests' }
         Mock Save-GitHubZip { throw 'network disabled in tests' }
         $claudeJson = Join-Path $m.Home '.claude.json'
@@ -121,7 +123,7 @@ Describe 'UnityAIDevkit' {
 
         It 'reports failure when winget fails' {
             Add-FakeTool $m 'winget' -Exit 1
-            Invoke-ComponentAction (Get-Component 'codex') 'install' | Should -BeFalse
+            Invoke-ComponentAction (Get-Component 'git') 'install' | Should -BeFalse
         }
 
         It 'updates a standalone uv with "uv self update" when winget does not manage it' {
@@ -133,8 +135,8 @@ Describe 'UnityAIDevkit' {
 
         It 'does not fail an update of a tool installed outside winget' {
             Add-FakeTool $m 'winget' -SubcommandExit @{ upgrade = -1978335212 }
-            Add-FakeTool $m 'codex' -Version 'codex-cli 0.172.0'   # e.g. installed with npm
-            Invoke-ComponentAction (Get-Component 'codex') 'update' | Should -BeTrue
+            Add-FakeTool $m 'git' -Version 'git version 2.56.0.windows.1'   # e.g. installed from git-scm.com
+            Invoke-ComponentAction (Get-Component 'git') 'update' | Should -BeTrue
         }
 
         It 'updates Claude Code with "claude update"' {
@@ -185,46 +187,123 @@ Describe 'UnityAIDevkit' {
         }
     }
 
-    Context 'Codex command link (winget portable package without symlink rights)' {
+    Context 'Codex CLI (official installer, migration from winget)' {
         BeforeEach {
-            # What winget leaves when it cannot create the `codex` symlink: package folder on PATH, no codex.exe.
-            $pkg = Join-Path $m.Local 'Microsoft\WinGet\Packages\OpenAI.Codex_Microsoft.Winget.Source_8wekyb3d8bbwe'
-            Write-TestFile (Join-Path $pkg 'codex-package.json') '{"entrypoint":"codex-x86_64-pc-windows-msvc.exe"}'
-            Write-TestFile (Join-Path $pkg 'codex-x86_64-pc-windows-msvc.exe') 'v2'
-            $env:Path = "$pkg;$env:Path"
             Add-FakeTool $m 'winget'
-            $link = Join-Path $pkg 'codex.exe'
+            # A winget portable package as older versions of this tool left it, with their codex.exe hard link.
+            $pkg = Join-Path $m.Local 'Microsoft\WinGet\Packages\OpenAI.Codex_Microsoft.Winget.Source_8wekyb3d8bbwe'
+            $newPkg = {
+                Write-TestFile (Join-Path $pkg 'codex-x86_64-pc-windows-msvc.exe') 'v1'
+                New-Item -ItemType HardLink -Path (Join-Path $pkg 'codex.exe') -Value (Join-Path $pkg 'codex-x86_64-pc-windows-msvc.exe') | Out-Null
+            }
+            # The official installer layout.
+            $root = Join-Path $m.Home '.codex\packages\standalone'
+            $release = Join-Path $root 'releases\0.173.0-x86_64-pc-windows-msvc'
+            $bin = Join-Path $m.Local 'Programs\OpenAI\Codex\bin'
+            $newNative = {
+                Write-TestFile (Join-Path $release 'bin\codex.exe') 'x'
+                New-Item -ItemType Junction -Path (Join-Path $root 'current') -Target $release | Out-Null
+                New-Item -ItemType Directory -Path (Split-Path -Parent $bin) -Force | Out-Null
+                New-Item -ItemType Junction -Path $bin -Target (Join-Path $root 'current\bin') | Out-Null
+            }
         }
 
-        It 'links codex.exe to the entry point after install' {
+        It 'installs with the official installer' {
             Invoke-ComponentAction (Get-Component 'codex') 'install' | Should -BeTrue
-            Test-Path $link | Should -BeTrue
-            (Get-Item $link).LinkType | Should -Be 'HardLink'
-            Get-CommandPath 'codex' | Should -Be $link
+            Should -Invoke Invoke-RemoteInstaller -Times 1 -ParameterFilter { $Url -eq 'https://chatgpt.com/codex/install.ps1' }
+            Get-FakeCalls $m | Where-Object { $_ -like 'winget*' } | Should -BeNullOrEmpty
         }
 
-        It 'replaces a stale link after an update' {
-            Write-TestFile $link 'v1'
+        It 'updates by running the official installer again' {
             Invoke-ComponentAction (Get-Component 'codex') 'update' | Should -BeTrue
-            [IO.File]::ReadAllText($link) | Should -Be 'v2'
+            Should -Invoke Invoke-RemoteInstaller -Times 1 -ParameterFilter { $Url -eq 'https://chatgpt.com/codex/install.ps1' }
         }
 
-        It 'leaves things alone when the winget alias works' {
-            Add-FakeTool $m 'codex'
-            Invoke-ComponentAction (Get-Component 'codex') 'install' | Should -BeTrue
-            Test-Path $link | Should -BeFalse
+        It 'plans a reinstall for a winget copy even when it is up to date' {
+            & $newPkg
+            Add-FakeTool $m 'codex' -Version 'codex-cli 0.173.0'
+            Mock Get-CodexLatestVersion { '0.173.0' }
+            (@(Get-InstallPlan @('codex'))[0]).Action | Should -Be 'migrate'
         }
 
-        It 'fails install when the entry point is missing' {
-            Remove-Item (Join-Path $pkg 'codex-x86_64-pc-windows-msvc.exe')
-            Invoke-ComponentAction (Get-Component 'codex') 'install' | Should -BeFalse
+        It 'plans nothing for an up-to-date official install' {
+            Add-FakeTool $m 'codex' -Version 'codex-cli 0.173.0'
+            Mock Get-CodexLatestVersion { '0.173.0' }
+            (@(Get-InstallPlan @('codex'))[0]).Action | Should -Be 'none'
         }
 
-        It 'removes the link before uninstalling' {
-            Repair-CodexCommand | Should -BeTrue
+        It 'moves a winget copy to the official installer' {
+            & $newPkg
+            Invoke-ComponentAction (Get-Component 'codex') 'migrate' | Should -BeTrue
+            Should -Invoke Invoke-RemoteInstaller -Times 1
+            (Get-FakeCalls $m) -join "`n" | Should -Match 'winget uninstall --id OpenAI\.Codex -e'
+            Test-Path $pkg | Should -BeFalse
+        }
+
+        It 'removes winget links and the PATH entry that winget left behind' {
+            & $newPkg
+            Add-FakeTool $m 'winget' -SubcommandExit @{ uninstall = -1978335212 }   # winget no longer knows the package
+            $links = Join-Path $m.Local 'Microsoft\WinGet\Links'
+            Write-TestFile (Join-Path $links 'other.txt') 'x'
+            $codexLink = Join-Path $links 'codex.exe'
+            $otherLink = Join-Path $links 'codex-other.exe'
+            $otherTarget = Join-Path $m.Root 'other.exe'
+            Write-TestFile $otherTarget 'x'
+            # mklink, unlike New-Item in PowerShell 5.1, can use Developer Mode instead of admin rights.
+            cmd /c "mklink `"$codexLink`" `"$(Join-Path $pkg 'codex-x86_64-pc-windows-msvc.exe')`" >nul 2>&1"
+            cmd /c "mklink `"$otherLink`" `"$otherTarget`" >nul 2>&1"
+            if (-not (Test-Path $codexLink) -or -not (Test-Path $otherLink)) {
+                Set-ItResult -Skipped -Because 'creating symlinks needs Developer Mode or admin rights'
+                return
+            }
+            Invoke-ComponentAction (Get-Component 'codex') 'migrate' | Should -BeTrue
+            # Get-ChildItem also lists dangling links, which Test-Path would report as missing.
+            $left = @(Get-ChildItem -LiteralPath $links -Force | ForEach-Object { $_.Name })
+            $left | Should -Not -Contain 'codex.exe'
+            $left | Should -Contain 'codex-other.exe'
+            Test-Path $pkg | Should -BeFalse
+            Should -Invoke Remove-UserPathEntry -Times 1 -ParameterFilter { $Dir -eq $pkg }
+        }
+
+        It 'keeps the winget copy when the official installer fails' {
+            & $newPkg
+            Mock Invoke-RemoteInstaller { $false }
+            Invoke-ComponentAction (Get-Component 'codex') 'migrate' | Should -BeFalse
+            Get-FakeCalls $m | Where-Object { $_ -like 'winget uninstall*' } | Should -BeNullOrEmpty
+            Test-Path (Join-Path $pkg 'codex.exe') | Should -BeTrue
+        }
+
+        It 'reports failure when winget cannot remove the old copy' {
+            & $newPkg
+            Add-FakeTool $m 'winget' -SubcommandExit @{ uninstall = 1 }
+            Invoke-ComponentAction (Get-Component 'codex') 'migrate' | Should -BeFalse
+        }
+
+        It 'uninstalls the official install and keeps user data' {
+            & $newPkg
+            & $newNative
+            Write-TestFile (Join-Path $m.Home '.codex\config.toml') 'x'
             Invoke-ComponentAction (Get-Component 'codex') 'uninstall' | Should -BeTrue
-            Test-Path $link | Should -BeFalse
-            (Get-FakeCalls $m) -join "`n" | Should -Match 'winget uninstall --id OpenAI\.Codex'
+            Test-Path $bin | Should -BeFalse
+            Test-Path $root | Should -BeFalse
+            Test-Path $pkg | Should -BeFalse
+            Test-Path (Join-Path $m.Home '.codex\config.toml') | Should -BeTrue
+            Should -Invoke Remove-UserPathEntry -Times 1 -ParameterFilter { $Dir -eq $bin }
+        }
+
+        It 'removes a junction without touching its target' {
+            $target = Join-Path $m.Root 'target'
+            Write-TestFile (Join-Path $target 'keep.txt') 'x'
+            $j = Join-Path $m.Root 'link'
+            New-Item -ItemType Junction -Path $j -Target $target | Out-Null
+            Remove-Junction $j
+            Test-Path $j | Should -BeFalse
+            Test-Path (Join-Path $target 'keep.txt') | Should -BeTrue
+        }
+
+        It 'does not claim to uninstall a Codex it did not install' {
+            Add-FakeTool $m 'codex' -Version 'codex-cli 0.172.0'   # e.g. npm
+            Invoke-ComponentAction (Get-Component 'codex') 'uninstall' | Should -BeFalse
         }
     }
 
@@ -615,10 +694,10 @@ Describe 'UnityAIDevkit' {
         It 'installs missing components in order, then configures and syncs' {
             Invoke-InstallUpdate @('t3', 'codex', 'git')
             $installs = @(Get-FakeCalls $m | Where-Object { $_ -like 'winget install*' })
-            $installs.Count | Should -Be 3
+            $installs.Count | Should -Be 2
             $installs[0] | Should -Match 'Git\.Git'
-            $installs[1] | Should -Match 'OpenAI\.Codex'
-            $installs[2] | Should -Match 'T3Tools\.T3Code'
+            $installs[1] | Should -Match 'T3Tools\.T3Code'
+            Should -Invoke Invoke-RemoteInstaller -Times 1 -ParameterFilter { $Url -eq 'https://chatgpt.com/codex/install.ps1' }
             Should -Invoke Set-T3AndTelemetry -Times 1
             Should -Invoke Invoke-Sync -Times 1
         }
@@ -626,7 +705,7 @@ Describe 'UnityAIDevkit' {
         It 'does nothing when the plan is declined' {
             Mock Read-YesNo { $false }
             Invoke-InstallUpdate @('codex')
-            Get-FakeCalls $m | Where-Object { $_ -like 'winget install*' } | Should -BeNullOrEmpty
+            Should -Invoke Invoke-RemoteInstaller -Times 0
             Should -Invoke Invoke-Sync -Times 0
         }
 
@@ -643,7 +722,7 @@ Describe 'UnityAIDevkit' {
             Mock Read-Choice { 'K' }
             Invoke-InstallUpdate @('codex')
             Test-Path (Join-Path $m.Home '.codex\config.toml') | Should -BeTrue
-            (Get-FakeCalls $m) -join "`n" | Should -Match 'winget install --id OpenAI\.Codex'
+            Should -Invoke Invoke-RemoteInstaller -Times 1 -ParameterFilter { $Url -eq 'https://chatgpt.com/codex/install.ps1' }
         }
 
         It 'skips a residual component when S is chosen' {
@@ -697,7 +776,7 @@ Describe 'UnityAIDevkit' {
             $calls = Get-FakeCalls $m
             $calls | Should -Not -Contain 'uv self update'
             ($calls -join "`n") | Should -Not -Match 'winget upgrade --id astral-sh\.uv'
-            ($calls -join "`n") | Should -Match 'winget install --id OpenAI\.Codex'
+            Should -Invoke Invoke-RemoteInstaller -Times 1 -ParameterFilter { $Url -eq 'https://chatgpt.com/codex/install.ps1' }
             Should -Invoke Invoke-Sync -Times 1
         }
 
@@ -753,6 +832,7 @@ Describe 'UnityAIDevkit' {
         It 'level 2 uninstalls the chosen programs and keeps their data' {
             Mock Read-Choice { '2' }
             Mock Select-Items { , @('codex', 't3') }
+            New-Item -ItemType Directory (Join-Path $m.Local 'Microsoft\WinGet\Packages\OpenAI.Codex_x') -Force | Out-Null
             Invoke-Uninstall
             $calls = (Get-FakeCalls $m) -join "`n"
             $calls | Should -Match 'winget uninstall --id OpenAI\.Codex'

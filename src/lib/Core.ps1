@@ -99,6 +99,14 @@ function Remove-UserEnv([string]$Name) {
     Remove-Item -Path "env:$Name" -ErrorAction SilentlyContinue
 }
 
+function Remove-UserPathEntry([string]$Dir) {
+    $path = Get-UserEnv 'Path'
+    if (-not $path) { return }
+    $parts = @($path.Split(';'))
+    $keep = @($parts | Where-Object { $_.TrimEnd('\') -ine $Dir.TrimEnd('\') })
+    if ($keep.Count -ne $parts.Count) { [Environment]::SetEnvironmentVariable('Path', ($keep -join ';'), 'User') }
+}
+
 function Invoke-RemoteInstaller([string]$Url) {
     # Runs a vendor's "irm <url> | iex" installer in a child process so it cannot touch this session.
     $cmd = "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; irm '$Url' | iex"
